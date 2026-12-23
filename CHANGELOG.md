@@ -5,7 +5,7 @@
 - **The current recipe is now DeepSeek-V4.1-Flash-1214**, in [`1214/`](1214/README.md): MiaAI-Lab's v1.5.2 two-Spark recipe
   with 74k1's EXL3-YAQA 2.86 bpw pack, eight engine patches (`0119` to `0126`), a launcher patch and our settings. The
   1017 recipe is retired; its files are unchanged and stay at the top level.
-- **New patch `0126`: small chat saves for a chat that stays in memory.** A very long chat now writes 14 to 17 MB a turn
+- **New patch `0126`: small chat saves for a chat that stays in memory.** A very long chat now writes 14 to 18 MB a turn
   instead of the whole conversation (774 to 807 MB at 414K to 443K tokens), with a full copy every 8th save. The engine's
   own `TF_DSV41_SESSION_DELTA=1` had no effect on a chat in use.
 - **New patch `0125`:** lxman's port of TensorFold #9830, so a chat that fails to restore cleans up only its own entry.

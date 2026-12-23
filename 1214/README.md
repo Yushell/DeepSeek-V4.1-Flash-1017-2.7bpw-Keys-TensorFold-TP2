@@ -28,7 +28,7 @@ Measured 2026-12-22 on this exact build unless a row says otherwise.
 | Reading a new prompt | 2K 2,290 to 2,477 · 8K 3,008 to 3,016 · **32K 3,316 to 3,328 tok/s** |
 | Follow-up in a 33K-token agent chat | whole reply in **1.1 s**, 99% of the prompt cached (10.7 s the first time) |
 | Follow-up in a very long chat, first token | median **1.7 s** at 415K to 469K tokens, **2.0 s** at 476K to 502K |
-| Saved per turn in a very long chat | **14 to 17 MB**, with a full copy (about 800 MB at 440K tokens) every 8th save |
+| Saved per turn in a very long chat | **14 to 18 MB**, with a full copy (about 800 MB at 440K tokens) every 8th save |
 | Both nodes killed in the middle of a reply | chat resumed from NVMe, **12 of 12 planted codes recalled**, same reply as before the kill |
 | Long context | 432,050-token needle found in 200.5 s (2026-12-20, before `0125` and `0126`); 942,597-token needle found in 659.1 s (2026-12-15, first build) |
 | Memory left after loading | 10.6 GiB on the first node, 8.6 GiB on the second |
@@ -59,7 +59,7 @@ The engine has a switch for writing only the new part, but it did nothing for a 
 
 | | Whole saves | `SESSION_DELTA=1` with `0126` |
 |---|---|---|
-| Size of a save at 414K to 443K tokens | 774 to 807 MB | 14 to 17 MB, a full copy every 8th save |
+| Size of a save at 414K to 443K tokens | 774 to 807 MB | 14 to 18 MB (the first one 47 MB), a full copy every 8th save |
 | Time to write it | 155 to 163 ms | 12 to 13 ms |
 | 24 turns in all | about 19 GB (calculated) | 2.72 GB |
 | First token with 700 new tokens | 1.79 s, chat at 396K to 413K | 1.57 s at 415K to 469K, 1.73 s at 476K to 502K |
