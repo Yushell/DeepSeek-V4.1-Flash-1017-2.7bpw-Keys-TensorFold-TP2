@@ -1,0 +1,220 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: colum <git@volf.co>
+Date: Wed, 16 Dec 2026 13:54:02 -0800
+Subject: [PATCH 106/106] dsv41: 0107 bounded prepared-image cache for the vision
+ sidecar
+
+Bind TensorFold's existing prepared image LRU to the sidecar build and
+preprocessing identity. Keep request validation and confidential mode.
+Report hits, misses, time, failures, bypasses, occupancy and evictions.
+---
+ zig/src/server/image_cache.zig   | 78 ++++++++++++++++++++++++++++++--
+ zig/src/server/serve.zig         | 14 +++++-
+ zig/src/server/server.zig        |  2 +-
+ zig/src/server/server_config.zig |  1 +
+ zig/src/server/status_routes.zig |  1 +
+ 5 files changed, 90 insertions(+), 6 deletions(-)
+
+diff --git a/zig/src/server/image_cache.zig b/zig/src/server/image_cache.zig
+index 106e56ccf..2a7fb80b9 100644
+--- a/zig/src/server/image_cache.zig
++++ b/zig/src/server/image_cache.zig
+@@ -9,12 +9,12 @@ const Allocator = std.mem.Allocator;
+ const Sha256 = std.crypto.hash.sha2.Sha256;
+ 
+ /// The cache as a request reaches it: the served model's folder keeps one model's images from another's.
+-pub const Use = struct { cache: *Cache, model: []const u8 };
++pub const Use = struct { cache: *Cache, model: []const u8, identity: []const u8 = "" };
+ 
+ /// `v.prepare`'s image, through the cache when `use` holds one; allocated in the request arena `a` either way.
+ pub fn prepare(use: ?Use, v: api.Vision, a: Allocator, bytes: []const u8, max_tokens: u32) !api.PreparedImage {
+     const u = use orelse return v.prepare(v.ctx, a, bytes, max_tokens);
+-    return u.cache.prepare(v, a, u.model, bytes, max_tokens);
++    return u.cache.prepareBound(v, a, u.model, u.identity, bytes, max_tokens);
+ }
+ 
+ /// Prepared images within a budget of their own bytes, the least recently used evicted first.
+@@ -23,9 +23,32 @@ pub const Cache = struct {
+     io: std.Io,
+     budget: usize,
+     used: usize = 0,
++    stats: Stats = .{},
+     mutex: std.Io.Mutex = .init,
+     entries: std.ArrayList(Entry) = .empty, // least recently used first
+ 
++    const Stats = struct {
++        hits: u64 = 0,
++        misses: u64 = 0,
++        evictions: u64 = 0,
++        bypasses: u64 = 0,
++        failures: u64 = 0,
++        prepare_ns: u64 = 0,
++        hit_ns: u64 = 0,
++    };
++
++    pub fn render(c: *Cache, w: *std.Io.Writer) !void {
++        c.mutex.lockUncancelable(c.io);
++        const snap = c.stats;
++        const current = c.used;
++        const entries = c.entries.items.len;
++        c.mutex.unlock(c.io);
++        inline for (@typeInfo(Stats).@"struct".field_names) |field| {
++            const name = "tensorfold:vision_cache_" ++ field ++ "_total";
++            try w.print("# TYPE " ++ name ++ " counter\n" ++ name ++ " {d}\n", .{@field(snap, field)});
++        }
++        try w.print("tensorfold:vision_cache_bytes {d}\ntensorfold:vision_cache_budget_bytes {d}\ntensorfold:vision_cache_entries {d}\n", .{ current, c.budget, entries });
++    }
+     const Key = struct { digest: [Sha256.digest_length]u8, max_tokens: u32 };
+     const Entry = struct { key: Key, arena: std.heap.ArenaAllocator, image: api.PreparedImage, bytes: usize };
+ 
+@@ -42,13 +65,36 @@ pub const Cache = struct {
+     }
+ 
+     pub fn prepare(c: *Cache, v: api.Vision, a: Allocator, model: []const u8, bytes: []const u8, max_tokens: u32) !api.PreparedImage {
++        return c.prepareBound(v, a, model, "", bytes, max_tokens);
++    }
++    fn prepareBound(c: *Cache, v: api.Vision, a: Allocator, model: []const u8, identity: []const u8, bytes: []const u8, max_tokens: u32) !api.PreparedImage {
++        const start = @import("clock.zig").nowNs(c.io);
+         var h = Sha256.init(.{});
++        h.update(identity);
++        h.update(&.{0});
+         h.update(model);
+         h.update(&.{0});
+         h.update(bytes);
+         const key: Key = .{ .digest = h.finalResult(), .max_tokens = max_tokens };
+-        if (try c.take(a, key)) |image| return image;
++        if (try c.take(a, key)) |hit| {
++            c.mutex.lockUncancelable(c.io);
++            defer c.mutex.unlock(c.io);
++            c.stats.hits += 1;
++            c.stats.hit_ns += @intCast(@max(0, @import("clock.zig").nowNs(c.io) - start));
++            return hit;
++        }
++        // Never hold the LRU mutex across a sidecar request.
++        const began = @import("clock.zig").nowNs(c.io);
++        var failed = true;
++        defer {
++            c.mutex.lockUncancelable(c.io);
++            defer c.mutex.unlock(c.io);
++            c.stats.misses += 1;
++            c.stats.failures += @intFromBool(failed);
++            c.stats.prepare_ns += @intCast(@max(0, @import("clock.zig").nowNs(c.io) - began));
++        }
+         const image = try v.prepare(v.ctx, a, bytes, max_tokens);
++        failed = false;
+         c.keep(key, image);
+         return image;
+     }
+@@ -66,7 +112,12 @@ pub const Cache = struct {
+     /// Keeps a copy of `image` when it fits the budget at all; a copy that fails keeps nothing.
+     fn keep(c: *Cache, key: Key, image: api.PreparedImage) void {
+         const bytes = bytesOf(image);
+-        if (bytes > c.budget) return;
++        if (bytes == 0 or bytes > c.budget) {
++            c.mutex.lockUncancelable(c.io);
++            defer c.mutex.unlock(c.io);
++            c.stats.bypasses += 1;
++            return;
++        }
+         var arena: std.heap.ArenaAllocator = .init(c.gpa);
+         const kept = copy(arena.allocator(), image) catch return arena.deinit();
+         c.mutex.lockUncancelable(c.io);
+@@ -75,6 +126,7 @@ pub const Cache = struct {
+         c.entries.ensureUnusedCapacity(c.gpa, 1) catch return arena.deinit();
+         while (c.used + bytes > c.budget) {
+             const old = c.entries.orderedRemove(0);
++            c.stats.evictions += 1;
+             c.used -= old.bytes;
+             old.arena.deinit();
+         }
+@@ -198,3 +250,21 @@ test "prepared-image cache: --vision-image-cache-mib is off by default and takes
+     for ([_][]const u8{ "-1", "1048577", "many" }) |bad|
+         try std.testing.expectError(error.Usage, cli.parse(a, &.{ "m", "--vision", "--vision-image-cache-mib", bad }, &u));
+ }
++
++test "sidecar identities isolate the same bytes and export cache hits" {
++    const t = std.testing;
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const cache = try Cache.create(t.allocator, t.io, 1024);
++    defer cache.destroy();
++    var count: Counted = .{};
++    for ([_][]const u8{ "v1", "v1", "v2" }) |id| {
++        _ = try prepare(.{ .cache = cache, .model = "/model", .identity = id }, count.vision(), arena.allocator(), "data", 256);
++    }
++    try t.expectEqual(@as(u32, 2), count.calls);
++    var out = std.Io.Writer.Allocating.init(t.allocator);
++    defer out.deinit();
++    try cache.render(&out.writer);
++    try t.expect(std.mem.indexOf(u8, out.written(), "vision_cache_hits_total 1\n") != null);
++    try t.expect(std.mem.indexOf(u8, out.written(), "vision_cache_misses_total 2\n") != null);
++}
+diff --git a/zig/src/server/serve.zig b/zig/src/server/serve.zig
+index a78817acf..26adad003 100644
+--- a/zig/src/server/serve.zig
++++ b/zig/src/server/serve.zig
+@@ -197,6 +197,17 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
+         std.debug.print("tensorfold: TENSORFOLD_WIRE: expected spark or native\n", .{});
+         return 1;
+     };
++    // DSV4.1 exposes the sidecar via Info.vision independently of --vision.
++    var image_mib = args.vision_image_cache_mib;
++    const encoder = env(s, "TENSORFOLD_VISION_CACHE_ID") orelse "";
++    if (env(s, "TENSORFOLD_VISION_CACHE_MIB")) |raw| {
++        const size = std.fmt.parseInt(u32, raw, 10) catch return 1;
++        if (size > 4096 or (size > 0 and (encoder.len == 0 or env(s, "TF_DSV41_VISION_ADDR") == null))) {
++            std.debug.print("tensorfold: image cache needs a sidecar and encoder identity, maximum 4096 MiB\n", .{});
++            return 1;
++        }
++        image_mib = size;
++    }
+     const journal = if (env(s, "TENSORFOLD_REQUEST_JOURNAL")) |path| @import("request_journal.zig").Journal.open(gpa, io, path) catch |e| {
+         std.debug.print("tensorfold: TENSORFOLD_REQUEST_JOURNAL {s}: {s}\n", .{ path, @import("request_journal.zig").why(e) });
+         return 1;
+@@ -233,7 +244,8 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
+         .responses_strict = args.responses_strict,
+         .vision_urls = args.vision_urls,
+         .vision_pdf = args.vision_pdf,
+-        .vision_image_cache_mib = args.vision_image_cache_mib,
++        .vision_image_cache_mib = if (args.confidential) 0 else image_mib,
++        .vision_cache_identity = encoder,
+         .video_store_mib = args.video_store_mib,
+         .video_ttl_seconds = args.video_ttl_seconds,
+         .video_max_jobs = args.video_max_jobs,
+diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
+index aeabf9766..ee36f9a18 100644
+--- a/zig/src/server/server.zig
++++ b/zig/src/server/server.zig
+@@ -159,7 +159,7 @@ pub const Server = struct {
+     /// The prepared-image cache keyed to the model folder now served; null when --vision-image-cache-mib is off.
+     pub fn imageCache(srv: *const Server) ?@import("image_cache.zig").Use {
+         const cache = srv.image_cache orelse return null;
+-        return .{ .cache = cache, .model = srv.config.model_dir };
++        return .{ .cache = cache, .model = srv.config.model_dir, .identity = srv.config.vision_cache_identity };
+     }
+     pub fn init(gpa: Allocator, io: std.Io, engine: api.Engine, text: model_text.Text, config: Config, keys: ?*auth.Store) !*Server {
+         if (config.handover) try @import("handover.zig").platform(); // before anything is made: Windows refuses it
+diff --git a/zig/src/server/server_config.zig b/zig/src/server/server_config.zig
+index ae56b9645..da0564906 100644
+--- a/zig/src/server/server_config.zig
++++ b/zig/src/server/server_config.zig
+@@ -53,6 +53,7 @@ pub const Config = struct {
+     vision_pdf: bool = false,
+     /// --vision-image-cache-mib: MiB of prepared images kept across requests (image_cache.zig); 0: off.
+     vision_image_cache_mib: u32 = 0,
++    vision_cache_identity: []const u8 = "",
+     seed_salt: i64 = 0,
+     silence_mid: bool = false,
+     silence_guard: bool = false,
+diff --git a/zig/src/server/status_routes.zig b/zig/src/server/status_routes.zig
+index ca381505e..7e080ca3f 100644
+--- a/zig/src/server/status_routes.zig
++++ b/zig/src/server/status_routes.zig
+@@ -209,6 +209,7 @@ fn scrape(srv: *Server, out: *std.Io.Writer.Allocating, snap: api.load_ledger.Sn
+     }
+     const name = if (srv.switch_state) |sw| if (sw.gen) |g| g.name else srv.config.served_name else srv.config.served_name;
+     @import("load_metrics.zig").render(&out.writer, snap, .{ .model = name, .backend = srv.config.identity.backend, .version = srv.config.identity.version }) catch return false;
++    if (srv.image_cache) |cache| cache.render(&out.writer) catch return false;
+     if (srv.config.admission.enabled()) @import("metrics.zig").renderAdmission(&out.writer, srv.admission.snapshot(srv.io)) catch return false;
+     if (srv.switch_state) |sw| model_switch.renderMetric(&out.writer, sw) catch return false;
+     @import("load_metrics.zig").renderConnections(&out.writer, srv.open_connections.load(.acquire)) catch return false;

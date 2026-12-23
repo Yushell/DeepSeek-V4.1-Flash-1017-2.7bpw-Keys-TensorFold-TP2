@@ -1,5 +1,10 @@
 # DeepSeek-V4.1-Flash-1017 · EXL3 2.7 bpw + Keys L10-35 · TensorFold TP2 (2x GB10)
 
+> [!IMPORTANT]
+> **Our current recipe is [DeepSeek-V4.1-Flash-1214](1214/README.md)**, in the `1214` folder: 74k1's EXL3-YAQA 2.86 bpw pack on MiaAI-Lab's v1.5.2 two-Spark recipe, with the patches and settings we add. 1M context, 16 streams, and **155.5 / 61.8 / 122.8 tok/s** (structured / prose / coding) on the same bench as below.
+>
+> **The 1017 recipe on this page is retired.** We replaced it on 2026-12-15. It stays here as measured in November 2026 and gets no further updates.
+
 A serving recipe and measured record for **DeepSeek-V4.1-Flash-1017** on two GB10 nodes: the 2.7 bpw object-oriented-architects EXL3 pack, grafted with the **drowzeys Keys L10-35** abliteration sidecar, served by **TensorFold Zig** at 1,048,576 context and **32 concurrent streams**.
 
 Everything below was measured on a 2x GB10 pair (128 GB unified memory each, two RoCE rails) in November 2026. The lane answers on `:8888` as `DeepSeek-V4.1-Flash-TF`.

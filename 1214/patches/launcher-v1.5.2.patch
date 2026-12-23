@@ -1,0 +1,249 @@
+diff --git a/scripts/config.sh b/scripts/config.sh
+index 18d0a61..12c1af0 100755
+--- a/scripts/config.sh
++++ b/scripts/config.sh
+@@ -125,10 +125,17 @@ SESSION_RAM_MIB="${SESSION_RAM_MIB:-256}"
+ # 0090: extra prompt snapshots at the system block and a rewind point (0 = off, 1 = on)
+ SESSION_MARKS="${SESSION_MARKS:-0}"
+ SESSION_DISK_GIB="${SESSION_DISK_GIB:-64}"
++# 0126: write a turn's session file as the pages past the turn it resumed (a whole file after at most 8 of those), not
++# the whole conversation every turn. Unset = the engine's default (off), 0 = off, 1 = on.
++SESSION_DELTA="${SESSION_DELTA:-${TF_DSV41_SESSION_DELTA:-}}"
+ PREFILL_PIECES="${PREFILL_PIECES:-1}"
+ PREFILL_DECODE_ROWS="${PREFILL_DECODE_ROWS:-512}"
+ # 0099: optional % of an eligible prefill round kept for the oldest admitted prompt (0 = off)
+ PREFILL_OLDEST_PCT="${PREFILL_OLDEST_PCT:-${TF_DSV41_PREFILL_OLDEST_PCT:-}}"
++# 0115: a long prompt's snapshot every PREFILL_SAVE_ROWS rows while it prefills, only the deepest kept (in RAM or parked
++# on the session disk), so a retry resumes there. Unset or 0 = off; else a multiple of 16, at least 64. 0115 also always
++# keeps the rows a prompt reached when its client cancels mid-prefill; this setting does not turn that off.
++PREFILL_SAVE_ROWS="${PREFILL_SAVE_ROWS:-${TF_DSV41_PREFILL_SAVE_ROWS:-}}"
+ SSE_PACE="${SSE_PACE:-1}"
+ ENGRAM_GATE="${ENGRAM_GATE:-1}"
+ ENGRAM_WARM="${ENGRAM_WARM:-1}"
+@@ -157,6 +164,10 @@ DRAFT_ALPHA="${DRAFT_ALPHA:-}"
+ DRAFT_BETA="${DRAFT_BETA:-}"
+ DRAFT_TOPP="${DRAFT_TOPP:-}"
+ PF_DENSE_FP8="${PF_DENSE_FP8:-1}"
++PF_MOE_FP8="${PF_MOE_FP8:-0}"
++PF_MOE_BF16_Y="${PF_MOE_BF16_Y:-0}"
++PF_ROUTER_TC="${PF_ROUTER_TC:-0}"
++PF_WS_KEEP="${PF_WS_KEEP:-0}"
+ PREFETCH_AHEAD="${PREFETCH_AHEAD:-1}"
+ R1="${R1:-1}"
+ OWN_PREFILL="${OWN_PREFILL:-1}"
+@@ -242,6 +253,7 @@ EX_STACKS="${EX_STACKS:-${TF_DSV41_EX_STACKS:-1}}"
+ STREAM_LAZY="${STREAM_LAZY:-${TF_DSV41_STREAM_LAZY:-1}}"
+ VISION_EMBED_CACHE_MIB="${VISION_EMBED_CACHE_MIB:-0}"
+ VISION_IDLE_UNLOAD_S="${VISION_IDLE_UNLOAD_S:-$([[ "$VISION_ON_WORKER" == 1 ]] && echo 60 || echo 0)}"
++VISION_CACHE_MIB="${VISION_CACHE_MIB:-128}"         # 0119 prepared-image payload cache on rank 0 (0 disables)
+ VISION_WAIT="${VISION_WAIT:-300}"
+ SECCOMP_IO_URING="${SECCOMP_IO_URING:-1}"
+ # spark-attic (https://github.com/bertholomus/spark-attic): lend unused GB10 display carveout to KV pool.
+@@ -355,6 +367,7 @@ check_runtime_memory_knobs() {
+   check_nonneg_finite_gib SERVE_DIP_GIB "$SERVE_DIP_GIB"
+   check_nonneg_finite_gib POST_BOOT_GIB "$POST_BOOT_GIB"
+   check_nonneg_finite_gib SESSION_RESIDENT_GIB "$SESSION_RESIDENT_GIB"
++  [[ -z "$SESSION_DELTA" || "$SESSION_DELTA" =~ ^[01]$ ]] || die "SESSION_DELTA must be 0 or 1, not $SESSION_DELTA"
+   check_nonneg_finite_gib PF_WS_FLOOR_GIB "$PF_WS_FLOOR_GIB"
+   check_nonneg_finite_gib GRAPH_FLOOR_GIB "$GRAPH_FLOOR_GIB"
+   LC_ALL=C awk -v h="$FLOOR_HARD_GIB" -v f="$FLOOR_GIB" 'BEGIN { exit !(h > 0 && h <= f) }' \
+@@ -490,8 +503,10 @@ dsv41_engine_env() {
+   )
+   [[ -z "${SERVE_DIP_GIB:-${TF_DSV41_SERVE_DIP_GIB:-}}" ]] || _out+=("TF_DSV41_SERVE_DIP_GIB=${SERVE_DIP_GIB:-$TF_DSV41_SERVE_DIP_GIB}")
+   [[ -z "$PREFILL_OLDEST_PCT" ]] || _out+=("TF_DSV41_PREFILL_OLDEST_PCT=$PREFILL_OLDEST_PCT")
++  [[ -z "$PREFILL_SAVE_ROWS" ]] || _out+=("TF_DSV41_PREFILL_SAVE_ROWS=$PREFILL_SAVE_ROWS")
+   [[ -z "$POST_BOOT_GIB" ]] || _out+=("TF_DSV41_POST_BOOT_GIB=$POST_BOOT_GIB")
+   [[ -z "$SESSION_RESIDENT_GIB" ]] || _out+=("TF_DSV41_SESSION_RESIDENT_GIB=$SESSION_RESIDENT_GIB")
++  [[ -z "$SESSION_DELTA" ]] || _out+=("TF_DSV41_SESSION_DELTA=$SESSION_DELTA")
+   [[ -z "$PF_WS_FLOOR_GIB" ]] || _out+=("TF_DSV41_PF_WS_FLOOR_GIB=$PF_WS_FLOOR_GIB")
+   [[ -z "$GRAPH_FLOOR_GIB" ]] || _out+=("TF_DSV41_GRAPH_FLOOR_GIB=$GRAPH_FLOOR_GIB")
+   [[ -z "$GRAPHS_MAX" ]] || _out+=("TF_DSV41_GRAPHS_MAX=$GRAPHS_MAX")
+@@ -523,6 +538,8 @@ dsv41_engine_env() {
+   [[ -z "$PREFILL_ROWS" ]] || _out+=("TF_DSV41_PREFILL_ROWS=$PREFILL_ROWS")
+   [[ "$PF_4K" != "1" ]] || _out+=("TF_DSV41_PF_4K=1" "TF_DSV41_PF_4K_MEMORY_OK=1")
+   [[ "$PF_WS_SHARE" != "1" ]] || _out+=("TF_DSV41_PF_WS_SHARE=1")
++  [[ "$PF_WS_KEEP" != "1" ]] || _out+=("TF_DSV41_PF_WS_KEEP=1")
++  [[ -z "${PF_WS_FLOOR_GIB:-${TF_DSV41_PF_WS_FLOOR_GIB:-}}" ]] || _out+=("TF_DSV41_PF_WS_FLOOR_GIB=${PF_WS_FLOOR_GIB:-$TF_DSV41_PF_WS_FLOOR_GIB}")
+   [[ "$GM_GU2" != "1" ]] || _out+=("TF_DSV41_GM_GU2=1")
+   [[ -z "$ROUND_GRAPH_HEAD" ]] || _out+=("TF_DSV41_ROUND_GRAPH_HEAD=$ROUND_GRAPH_HEAD")
+   [[ -z "$DEPTH_JOINT" ]] || _out+=("TF_DSV41_DEPTH_JOINT=$DEPTH_JOINT")
+@@ -564,6 +581,11 @@ dsv41_engine_env() {
+   [[ -z "$DRAFT_BETA" ]] || _out+=("TF_DSV41_DRAFT_BETA=$DRAFT_BETA")
+   [[ -z "$DRAFT_TOPP" ]] || _out+=("TF_DSV41_DRAFT_TOPP=$DRAFT_TOPP")
+   [[ -z "$PF_DENSE_FP8" ]] || _out+=("TF_DSV41_PF_DENSE_FP8=$PF_DENSE_FP8")
++  [[ -z "$PF_MOE_FP8" ]] || _out+=("TF_DSV41_PF_MOE_FP8=$PF_MOE_FP8")
++  [[ "$PF_MOE_BF16_Y" != "1" ]] || _out+=("TF_DSV41_PF_MOE_BF16_Y=1")
++  [[ "$PF_ROUTER_TC" != "1" ]] || _out+=("TF_DSV41_PF_ROUTER_TC=1")
++  [[ -z "${ENGRAM_WKV_FP8:-${TF_DSV41_ENGRAM_WKV_FP8:-}}" ]] || _out+=("TF_DSV41_ENGRAM_WKV_FP8=${ENGRAM_WKV_FP8:-$TF_DSV41_ENGRAM_WKV_FP8}")
++  [[ -z "${CUDA_FUSE_DEC:-${TF_DSV41_CUDA_FUSE_DEC:-}}" ]] || _out+=("TF_DSV41_CUDA_FUSE_DEC=${CUDA_FUSE_DEC:-$TF_DSV41_CUDA_FUSE_DEC}")
+   [[ -z "${DEPTH:-}" ]] || _out+=("TF_DSV41_DEPTH=$DEPTH")
+   [[ -z "${DRAFT_DEPTH:-}" ]] || _out+=("TF_DSV41_DRAFT_DEPTH=$DRAFT_DEPTH")
+   [[ -z "$LOOKUP_MAX_ROWS" ]] || _out+=("TF_DSV41_MAX_ROWS=$LOOKUP_MAX_ROWS")
+diff --git a/scripts/test_scripts.py b/scripts/test_scripts.py
+index 6820e65..e8599f3 100644
+--- a/scripts/test_scripts.py
++++ b/scripts/test_scripts.py
+@@ -705,6 +705,32 @@ class ResidentLimit(ScriptTest):
+                 self.assertIn("SESSION_RESIDENT_GIB must be", out)
+ 
+ 
++class SessionDelta(ScriptTest):
++    """SESSION_DELTA forwards when set (0 or 1) and anything else fails before a restart stops a rank."""
++
++    def forwarded(self, extra):
++        code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}" | grep SESSION_DELTA || true', extra)
++        self.assertEqual(code, 0, out)
++        return out.split()
++
++    def test_unset_is_not_forwarded(self):
++        self.assertEqual(self.forwarded({}), [])
++
++    def test_set_and_precedence(self):
++        self.assertEqual(self.forwarded({"SESSION_DELTA": "1"}), ["TF_DSV41_SESSION_DELTA=1"])
++        self.assertEqual(self.forwarded({"SESSION_DELTA": "0"}), ["TF_DSV41_SESSION_DELTA=0"])
++        self.assertEqual(self.forwarded({"TF_DSV41_SESSION_DELTA": "1"}), ["TF_DSV41_SESSION_DELTA=1"])
++        self.assertEqual(self.forwarded({"TF_DSV41_SESSION_DELTA": "1", "SESSION_DELTA": "0"}),
++                         ["TF_DSV41_SESSION_DELTA=0"])
++
++    def test_invalid_values_fail_before_restart(self):
++        for bad in ("2", "yes", "-1", "01"):
++            with self.subTest(bad=bad):
++                code, out = self.run_script(["start.sh", "restart"], {"DRY_RUN": "1", "SESSION_DELTA": bad})
++                self.assertNotEqual(code, 0, out)
++                self.assertIn("SESSION_DELTA must be", out)
++
++
+ class LookupRows(ScriptTest):
+     """LOOKUP_MAX_ROWS forwards TF_DSV41_MAX_ROWS and validates 2..16 before restart."""
+ 
+@@ -752,6 +778,31 @@ class OldestPrefill(ScriptTest):
+                 self.assertIn("PREFILL_OLDEST_PCT must be", out)
+ 
+ 
++class PrefillSaveRows(ScriptTest):
++    """PREFILL_SAVE_ROWS forwards TF_DSV41_PREFILL_SAVE_ROWS only when set and validates 0 or a multiple of 16 >= 64."""
++
++    def test_optional_interval_and_precedence(self):
++        for extra, want in [
++            ({}, []),
++            ({"PREFILL_SAVE_ROWS": ""}, []),
++            ({"PREFILL_SAVE_ROWS": "0"}, ["TF_DSV41_PREFILL_SAVE_ROWS=0"]),
++            ({"PREFILL_SAVE_ROWS": "131072"}, ["TF_DSV41_PREFILL_SAVE_ROWS=131072"]),
++            ({"TF_DSV41_PREFILL_SAVE_ROWS": "64"}, ["TF_DSV41_PREFILL_SAVE_ROWS=64"]),
++            ({"TF_DSV41_PREFILL_SAVE_ROWS": "64", "PREFILL_SAVE_ROWS": "65536"}, ["TF_DSV41_PREFILL_SAVE_ROWS=65536"]),
++        ]:
++            with self.subTest(extra=extra):
++                code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
++                self.assertEqual(code, 0, out)
++                self.assertEqual([x for x in out.splitlines() if x.startswith("TF_DSV41_PREFILL_SAVE_ROWS=")], want)
++
++    def test_invalid_interval_fails_before_restart(self):
++        for bad in ("-16", "48", "100", "131073", "12.5", "abc", "99999999999999999999"):
++            with self.subTest(bad=bad):
++                code, out = self.run_script(["start.sh", "restart"], {"DRY_RUN": "1", "PREFILL_SAVE_ROWS": bad})
++                self.assertNotEqual(code, 0, out)
++                self.assertIn("PREFILL_SAVE_ROWS must be", out)
++
++
+ class EffortBudgets(StartRestart):
+     """THINKING_BUDGET_LOW / MEDIUM forward only when non-zero and reject invalid values."""
+ 
+diff --git a/start.sh b/start.sh
+index 8ac7bd3..a1960d1 100755
+--- a/start.sh
++++ b/start.sh
+@@ -40,6 +40,8 @@ vision_preflight() {
+     die "VISION_EMBED_CACHE_MIB must be an integer from 0 to 4096, not $VISION_EMBED_CACHE_MIB"
+   [[ "$VISION_IDLE_UNLOAD_S" =~ ^(0|[1-9][0-9]{0,5})$ ]] || \
+     die "VISION_IDLE_UNLOAD_S must be an integer from 0 to 999999, not $VISION_IDLE_UNLOAD_S"
++  [[ "$VISION_CACHE_MIB" =~ ^(0|[1-9][0-9]{0,3})$ ]] && (( VISION_CACHE_MIB <= 4096 )) || \
++    die "VISION_CACHE_MIB must be an integer from 0 to 4096, not $VISION_CACHE_MIB"
+   [[ "$VISION_CONTAINER" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die "invalid VISION_CONTAINER"
+   for v in VISION_PORT VISION_WAIT VISION_MAX_IMAGES VISION_MAX_ROWS; do
+     [[ "${!v}" =~ ^[1-9][0-9]{0,8}$ ]] || die "$v must be a positive integer"
+@@ -239,6 +241,9 @@ done
+ (( ${#CONTEXT} <= 7 && CONTEXT <= 1048576 )) || die "CONTEXT is at most 1048576, not $CONTEXT"
+ (( ${#PARALLEL} <= 2 && PARALLEL <= 16 )) || die "PARALLEL is 1 to 16, not $PARALLEL"
+ [[ -z "$PREFILL_OLDEST_PCT" || "$PREFILL_OLDEST_PCT" =~ ^(0|[1-9][0-9]?|100)$ ]] || die "PREFILL_OLDEST_PCT must be a whole percentage from 0 to 100"
++# Check decimal length first (as above): at most 7 digits, so no checkpoint interval runs past the 1M context.
++[[ -z "$PREFILL_SAVE_ROWS" || "$PREFILL_SAVE_ROWS" == 0 || ( "$PREFILL_SAVE_ROWS" =~ ^[1-9][0-9]{0,6}$ && $(( PREFILL_SAVE_ROWS % 16 )) -eq 0 && PREFILL_SAVE_ROWS -ge 64 ) ]] || \
++  die "PREFILL_SAVE_ROWS must be 0 or a multiple of 16 from 64 to 9999999, not $PREFILL_SAVE_ROWS"
+ [[ -z "$LOOKUP_MAX_ROWS" || "$LOOKUP_MAX_ROWS" =~ ^([2-9]|1[0-6])$ ]] || die "LOOKUP_MAX_ROWS must be an integer from 2 to 16, not $LOOKUP_MAX_ROWS"
+ check_runtime_memory_knobs
+ for v in THINKING_BUDGET_LOW THINKING_BUDGET_MEDIUM; do
+@@ -709,6 +714,17 @@ if (( ATTIC_ACTIVE[0] == 1 )); then
+     "TF_CUDA_CARVEOUT_MIB=${ATTIC_MIB[0]}"
+   )
+ fi
++if [[ "$VISION" == 1 && "$VISION_CACHE_MIB" != 0 ]]; then
++  # One process-local cache per sidecar launch. Include the pack, model,
++  # preprocessing code and row limits. Token caps are part of each LRU key.
++  if (( DRY )); then
++    encoder_id=dry-run
++  else
++    encoder_id=$( { printf '%s\n' "$IMAGE" "$MODEL_DIR" "$(model_fingerprint)" "$VISION_MAX_IMAGES" "$VISION_MAX_ROWS" "$VISION_ADDR"
++                    sha256sum tools/vision/vision_encoder.py; } | sha256sum | cut -d' ' -f1 )
++  fi
++  here+=(-e "TENSORFOLD_VISION_CACHE_MIB=$VISION_CACHE_MIB" -e "TENSORFOLD_VISION_CACHE_ID=$encoder_id")
++fi
+ for x in "${ENGINE_ENV[@]}" "${ATTIC_ENV_R0[@]}" "TF_TP_RANK=0" "TF_TP_ROCE_HCA=${NODE_HCAS[0]}"; do here+=(-e "$x"); done
+ rank_nccl_args 0
+ here+=("${NCCL_ARGS[@]}" "$IMAGE" "${SERVE[@]}")
+diff --git a/tools/test_pool_settings.py b/tools/test_pool_settings.py
+index 25fca3b..7e2a0a5 100644
+--- a/tools/test_pool_settings.py
++++ b/tools/test_pool_settings.py
+@@ -69,5 +69,53 @@ detect_links() {
+                     self.assertIn("WORKER is not set" if n <= upper else key + " is ", result.stderr)
+ 
+ 
++    def test_pf_moe_fp8_forwarded_to_both_ranks(self):
++        for setting, expected in [(None, "0"), ("0", "0"), ("1", "1")]:
++            with self.subTest(PF_MOE_FP8=setting):
++                extra = {} if setting is None else {"PF_MOE_FP8": setting}
++                result = self.launch(WORKER="test-peer", **extra)
++                self.assertEqual(result.returncode, 0, result.stderr)
++                commands = [shlex.split(s) for s in result.stdout.splitlines() if "docker run " in s]
++                self.assertEqual(len(commands), 2)
++                for cmd in commands:
++                    self.assertEqual(
++                        [x for x in cmd if x.startswith("TF_DSV41_PF_MOE_FP8=")],
++                        [f"TF_DSV41_PF_MOE_FP8={expected}"],
++                    )
++
++    def test_pf_0112_flags_forwarded_to_both_ranks(self):
++        result = self.launch(
++            WORKER="test-peer",
++            PF_MOE_FP8="1",
++            PF_MOE_BF16_Y="1",
++            PF_ROUTER_TC="1",
++            PF_WS_KEEP="1",
++            PF_WS_FLOOR_GIB="3.0",
++        )
++        self.assertEqual(result.returncode, 0, result.stderr)
++        commands = [shlex.split(s) for s in result.stdout.splitlines() if "docker run " in s]
++        self.assertEqual(len(commands), 2)
++        for cmd in commands:
++            for kv in (
++                "TF_DSV41_PF_MOE_FP8=1",
++                "TF_DSV41_PF_MOE_BF16_Y=1",
++                "TF_DSV41_PF_ROUTER_TC=1",
++                "TF_DSV41_PF_WS_KEEP=1",
++                "TF_DSV41_PF_WS_FLOOR_GIB=3.0",
++            ):
++                self.assertIn(kv, cmd)
++
++    def test_0114_engram_fp8_and_cuda_fuse_dec_forwarded(self):
++        for setting in ("0", "1"):
++            with self.subTest(setting=setting):
++                result = self.launch(WORKER="test-peer", ENGRAM_WKV_FP8=setting, CUDA_FUSE_DEC=setting)
++                self.assertEqual(result.returncode, 0, result.stderr)
++                commands = [shlex.split(s) for s in result.stdout.splitlines() if "docker run " in s]
++                self.assertEqual(len(commands), 2)
++                for cmd in commands:
++                    self.assertIn(f"TF_DSV41_ENGRAM_WKV_FP8={setting}", cmd)
++                    self.assertIn(f"TF_DSV41_CUDA_FUSE_DEC={setting}", cmd)
++
++
+ if __name__ == "__main__":
+     unittest.main()

@@ -1,5 +1,22 @@
 # Changelog
 
+## v2.0.0 · 2026-12-22
+
+- **The current recipe is now DeepSeek-V4.1-Flash-1214**, in [`1214/`](1214/README.md): MiaAI-Lab's v1.5.2 two-Spark recipe
+  with 74k1's EXL3-YAQA 2.86 bpw pack, eight engine patches (`0119` to `0126`), a launcher patch and our settings. The
+  1017 recipe is retired; its files are unchanged and stay at the top level.
+- **New patch `0126`: small chat saves for a chat that stays in memory.** A very long chat now writes 14 to 17 MB a turn
+  instead of the whole conversation (774 to 807 MB at 414K to 443K tokens), with a full copy every 8th save. The engine's
+  own `TF_DSV41_SESSION_DELTA=1` had no effect on a chat in use.
+- **New patch `0125`:** lxman's port of TensorFold #9830, so a chat that fails to restore cleans up only its own entry.
+- Measured on this build: house bench **155.5 / 61.8 / 122.8 tok/s** (structured / prose / coding), 16 streams
+  **188.2 tok/s** in total, 32K prompts read at **3,316 to 3,328 tok/s**. After a hard kill of both nodes in the middle of
+  a reply, a 475K-token chat resumed from NVMe with 12 of 12 planted codes recalled.
+- Added `1214/scripts/session_saves.py` (shows which saves are small, checks them against their checksums) and
+  `1214/scripts/deep_chat.py` (long-chat timing and recall after a restart).
+- Checked before publishing: a clean v1.5.2 checkout with these patches gives the image tag our lane runs
+  (`b668b53f43c4`), and the launcher's 137 tests pass.
+
 ## v1.5.1 · 2026-11-24
 
 - Added the 4 x 1M capacity row: four 1,048,576-token prompts at once, **4/4 needles found, 4/4 replies equal to

@@ -1,0 +1,77 @@
+Subject: [PATCH] sessions: 0126 a RAM-resumed turn's delta builds on the turn it resumed
+
+TF_DSV41_SESSION_DELTA=1 wrote no deltas for a live agent: a slot's origin (the file its leading pages came from) was set
+by an NVMe restore only, and a RAM resume just handed on the entry's older origin, so every turn of a chat that stays in
+RAM was parked whole (1.2 GB a turn at 700K tokens, before the first token of the next one).
+
+With skip_covered off (the DeepSeek family's default) the entry a turn resumes from is itself parked before that turn is,
+so a RAM resume now takes that entry as the origin. beginPark is unchanged: it looks the file up, keeps the chain at most
+max_chain (8) long and writes the entry whole when the file is not there. No file format, identity or default changes;
+policies with skip_covered on, or delta off, behave as before.
+
+---
+diff --git a/zig/src/sessions/store_ram.zig b/zig/src/sessions/store_ram.zig
+index cb3e2dd4..fd165008 100644
+--- a/zig/src/sessions/store_ram.zig
++++ b/zig/src/sessions/store_ram.zig
+@@ -82,7 +82,11 @@ pub fn restoreRam(s: *Store, id: u32, slot: *Slot) !Bounded {
+         }
+         try slot.push(dst);
+     }
+-    if (e.extra.origin) |o| slot.origin = .{ .key = o.key, .pages = @min(o.pages, full) };
++    // Older turns are written too (skip_covered off): by the time a turn resumed from this entry is parked, this entry
++    // has its own file, so the park writes only the pages past it. A park whose base file is gone is written whole.
++    if (s.policy.delta and !s.policy.skip_covered and full > 0) {
++        slot.origin = .{ .key = e.key, .pages = full };
++    } else if (e.extra.origin) |o| slot.origin = .{ .key = o.key, .pages = @min(o.pages, full) };
+     s.touch(id);
+     s.stats.hits_ram += 1;
+     return e.extra.bounded.?;
+diff --git a/zig/src/sessions/store_test.zig b/zig/src/sessions/store_test.zig
+index 13c40760..aec2e671 100644
+--- a/zig/src/sessions/store_test.zig
++++ b/zig/src/sessions/store_test.zig
+@@ -694,3 +694,43 @@ test "find names its miss: a hit under a kept entry that holds the whole prompt
+     try testing.expectEqual(@as(u64, 300), (try r.store.find(1, a[0..305])).?.pos);
+     try testing.expect(last.reason == .ends_inside and last.shared == 305 and last.resumed == 300);
+ }
++
++/// One live agent chat under the DeepSeek policy: every turn resumes from RAM and the turn before it is parked.
++fn liveChat(gpa: std.mem.Allocator, root: []const u8, delta: bool) ![3]u64 {
++    var r: Rank = undefined;
++    try r.init(gpa, root, 1, 0, .{ .ram_bytes = 3000, .skip_covered = false, .delta = delta });
++    defer r.deinit();
++    const s = try r.pool.newSlot(64 * page);
++    const a = try chatIds(gpa, 1, 60 * page);
++    defer gpa.free(a);
++    var len: usize = 10 * page + 7;
++    for (0..24) |k| {
++        try testing.expectEqualStrings(if (k == 0) "fresh" else "ram", try turn(gpa, &r, s, 1, a[0..len]));
++        len += page + 5;
++    }
++    return .{ r.store.stats.parks, r.store.stats.delta_parks, r.disk.stats.bytes_written };
++}
++
++test "a live chat's older turns park as deltas on the turn before, whole again past the longest chain, and a restart resumes them" {
++    const gpa = testing.allocator;
++    var tmp = testing.tmpDir(.{});
++    defer tmp.cleanup();
++    const whole_root = try tmpRoot(gpa, &tmp, "whole");
++    defer gpa.free(whole_root);
++    const root = try tmpRoot(gpa, &tmp, "delta");
++    defer gpa.free(root);
++    const whole = try liveChat(gpa, whole_root, false);
++    const delta = try liveChat(gpa, root, true);
++    try testing.expectEqual([2]u64{ 23, 0 }, whole[0..2].*);
++    try testing.expectEqual([2]u64{ 23, 20 }, delta[0..2].*); // turns 1, 10 and 19 whole: at most 8 deltas on a file
++    try testing.expect(delta[2] * 4 < whole[2]);
++    // a new process resumes the newest parked turn (the 23rd) through its chain, every row checked by turn()
++    var r: Rank = undefined;
++    try r.init(gpa, root, 1, 0, .{ .ram_bytes = 3000, .skip_covered = false, .delta = true });
++    defer r.deinit();
++    try testing.expectEqual(@as(u32, 23), try r.store.reconcile());
++    const s = try r.pool.newSlot(64 * page);
++    const a = try chatIds(gpa, 1, 60 * page);
++    defer gpa.free(a);
++    try testing.expectEqualStrings("disk", try turn(gpa, &r, s, 1, a[0 .. 40 * page]));
++}

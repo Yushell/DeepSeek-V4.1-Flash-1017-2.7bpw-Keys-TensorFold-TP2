@@ -1,0 +1,58 @@
+# Copy to scripts/local.sh in the patched v1.5.2 recipe checkout and fill in the first block.
+# These are the settings our pair serves with. Anything not listed keeps the recipe's v1.5.2 default.
+
+# --- yours ---------------------------------------------------------------------------------------------------------
+WORKER=user@192.0.2.2                # SSH target of the second node (key-based)
+FABRIC_PEER=192.0.2.12               # the second node's ConnectX-7 IPv4 address
+MODEL_DIR=$HOME/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-YAQA-ablit
+WORKER_MODEL_DIR=$HOME/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-YAQA-ablit
+API_KEY=1                            # the launcher writes a key to its state folder. Ours is 0, on a private network.
+
+# --- model ---------------------------------------------------------------------------------------------------------
+MODEL_ID=74k1/DeepSeek-V4.1-Flash-1214-EXL3-YAQA
+MODEL_REVISION=c3bcb57cd8c8a4400dbecb149abb0968e7fb3302
+MODEL_NAME=DeepSeek-V4.1-Flash-1214-EXL3-YAQA-ablit
+ENGRAM_ID=deepseek-ai/DeepSeek-V4.1-Flash-1214
+ENGRAM_REVISION=1589ebaad349c28fa53ee02584ff0b48c1728522
+CONTAINER_NAME=dsv41-1214-yaqa-tf
+SERVED_NAME=DeepSeek-V4.1-Flash-1214
+PORT=8888
+
+# --- shape: two full 1M chats, or 16 streams at 128K each ----------------------------------------------------------
+CONTEXT=1048576
+POOL_TOKENS=2097152
+PARALLEL=16
+DRAFTS=1
+
+# --- chats: cached in every slot, kept on NVMe, only the new part written each turn (patch 0126) --------------------
+SESSIONS=1
+SESSION_SLOTS=1
+SESSION_DELTA=1
+
+# --- prompt reading ------------------------------------------------------------------------------------------------
+PREFILL_PIECES=1
+PREFILL_DECODE_ROWS=512
+PREFILL_OLDEST_PCT=25                # a long prompt keeps a quarter of each round while short ones keep arriving
+PF_MOE_FP8=1                         # patch 0119
+PF_MOE_BF16_Y=1                      # patch 0120
+PF_ROUTER_TC=1                       # patch 0120
+PF_WS_KEEP=1                         # patch 0120
+PF_WS_FLOOR_GIB=3.0
+ENGRAM_WKV_FP8=1                     # patch 0122
+CUDA_FUSE_DEC=1                      # patch 0122
+SSE_PACE=1
+
+# --- images, on the second node because the first one has less memory to spare --------------------------------------
+VISION=1
+VISION_ON_WORKER=1
+VISION_WARMUP=1
+VISION_IDLE_UNLOAD_S=0               # stay loaded; the 60 s default adds about 5 s to the first image after a pause
+VISION_MALLOC_TUNING=1
+VISION_CACHE_MIB=128                 # patch 0124
+VISION_EMBED_CACHE_MIB=256
+
+# --- memory floors, GiB --------------------------------------------------------------------------------------------
+FLOOR_GIB=3.5
+FLOOR_HARD_GIB=2.0
+SERVE_DIP_GIB=2.0
+MEMGUARD_GIB=2.0
