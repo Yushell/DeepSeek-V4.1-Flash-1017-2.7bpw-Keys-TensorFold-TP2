@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.1.0 · 2026-12-23
+
+- **The DeepSeek-V4.1-Flash-1214 recipe moved to its own repository:**
+  [DeepSeek-V4.1-Flash-1214-EXL3-YAQA-2.86bpw-Ablit-TensorFold-TP2](https://github.com/Yushell/DeepSeek-V4.1-Flash-1214-EXL3-YAQA-2.86bpw-Ablit-TensorFold-TP2).
+  The `1214/` folder was removed here; its files stay in git history up to v2.0.0, and the new repository continues from
+  MiaAI-Lab v1.6.1 with engine patches `0136` to `0138`, the launcher patch and the STREAM_SEARCH kernel (PR #318).
+- This repository now contains the retired DeepSeek-V4.1-Flash-1017 recipe only.
+
 ## v2.0.0 · 2026-12-22
 
 - **The current recipe is now DeepSeek-V4.1-Flash-1214**, in [`1214/`](1214/README.md): MiaAI-Lab's v1.5.2 two-Spark recipe
