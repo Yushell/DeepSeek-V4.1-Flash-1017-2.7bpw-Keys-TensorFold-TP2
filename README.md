@@ -1,7 +1,6 @@
 # DeepSeek-V4.1-Flash-1017 · EXL3 2.7 bpw + Keys L10-35 · TensorFold TP2 (2x GB10)
 
 > [!IMPORTANT]
-> [!IMPORTANT]
 > **The DeepSeek-V4.1-Flash-1214 recipe (EXL3-YAQA 2.86 bpw + L10-35 overlay on MiaAI-Lab v1.6.1) now has its own repository: [Yushell/DeepSeek-V4.1-Flash-1214-EXL3-YAQA-2.86bpw-Ablit-TensorFold-TP2](https://github.com/Yushell/DeepSeek-V4.1-Flash-1214-EXL3-YAQA-2.86bpw-Ablit-TensorFold-TP2).**
 >
 > **The 1017 recipe on this page is retired.** It was replaced in December 2026 and gets no further updates; it stays here as the measured November 2026 record. The former `1214/` folder is in this repository's history up to v2.0.0.
